@@ -225,6 +225,26 @@ def _problem_outcome(problem: str) -> str:
     return Outcome.NO_UCN if problem.startswith("no UCN") else Outcome.BAD_FORMAT
 
 
+def _delete_pdf(pdf_file: Path, row: dict) -> None:
+    """Delete one row's PDF once STAC is done with it. Never raises.
+
+    A failure is logged, not raised: the row's outcome matters more than the
+    file, and an exception here would replace it. The filename is never
+    logged, because it carries the person's name.
+
+    Args:
+        pdf_file: The PDF process_row wrote.
+        row: The row it belongs to, to say which one in the log.
+    """
+    try:
+        pdf_file.unlink(missing_ok=True)
+    except OSError as error:
+        logger.warning(
+            "%s: could not delete the PDF, it is still in %s: %s",
+            _describe(row), pdf_file.parent.name, error.strerror,
+        )
+
+
 def process_row(row: dict, ccis: CcisSession, runner: StacRunner, pdf_folder: Path) -> str:
     """Take one row from CCIS to STAC and return the outcome to write.
 
@@ -236,7 +256,8 @@ def process_row(row: dict, ccis: CcisSession, runner: StacRunner, pdf_folder: Pa
         row: One row dict from report_reader.
         ccis: The open CCIS session.
         runner: The open STAC runner.
-        pdf_folder: Where this run's PDFs are written.
+        pdf_folder: Where the row's PDF is written for the upload. It is
+            deleted again before this returns.
 
     Returns:
         One of the Outcome strings.
@@ -297,17 +318,18 @@ def process_row(row: dict, ccis: CcisSession, runner: StacRunner, pdf_folder: Pa
     pdf_folder.mkdir(parents=True, exist_ok=True)
     pdf_file = pdf_path_for(pdf_folder, row, has_record)
     pdf_file.write_bytes(result.pdf_bytes)
-    # The folder, not the filename: the filename carries the person's name.
-    # It starts with the row number, which is how to find it.
+    # Never the filename: it carries the person's name.
     logger.info(
-        "%s: %s captured, %s KB, saved in %s",
+        "%s: %s captured, %s KB",
         _describe(row),
         "CCIS record" if has_record else "no-results page",
-        len(result.pdf_bytes) // 1024, pdf_folder.name,
+        len(result.pdf_bytes) // 1024,
     )
 
-    # Then STAC. The PDF stays on disk either way: it is the audit trail, and
-    # the thing somebody would file by hand if this row needs it.
+    # Then STAC. The PDF is deleted as soon as STAC is done with it, whatever
+    # happened: a case that was not filed is still on the next report, which
+    # pulls a fresh one from CCIS, so a kept copy is only a rap sheet sitting
+    # on disk.
     try:
         runner.enter_row(
             row["ucn"], row["case_number"], row["name"], [pdf_file],
@@ -320,6 +342,8 @@ def process_row(row: dict, ccis: CcisSession, runner: StacRunner, pdf_folder: Pa
     except RowProblem as error:
         logger.warning("%s: not filed, %s", _describe(row), error)
         return Outcome.STAC_PROBLEM
+    finally:
+        _delete_pdf(pdf_file, row)
 
     if not has_record:
         filed, reached_save, rehearsed = (

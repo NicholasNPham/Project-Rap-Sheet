@@ -11,7 +11,8 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 import main  # noqa: E402
 from ccis import CcisResult  # noqa: E402
-from exceptions import RowProblem  # noqa: E402
+from exceptions import RowProblem, SystemProblem  # noqa: E402
+from stac import SaveMayHaveHappened  # noqa: E402
 from excel_handler import Outcome  # noqa: E402
 
 FAKE_PDF = b"%PDF-1.4 made-up bytes"
@@ -50,18 +51,32 @@ class ScriptedCcis:
 
 
 class FakeRunner:
-    """Stands in for StacRunner; records what it was asked to file."""
+    """Stands in for StacRunner; records what it was asked to file, or raises.
 
-    def __init__(self, upload_enabled: bool = True, save_enabled: bool = True):
+    The PDFs' names and bytes are read during the call, because process_row
+    deletes them once STAC is done.
+    """
+
+    def __init__(
+        self,
+        upload_enabled: bool = True,
+        save_enabled: bool = True,
+        error: Exception | None = None,
+    ):
         self.session = SimpleNamespace(
             upload_enabled=upload_enabled, save_enabled=save_enabled
         )
         self.calls: list[tuple] = []
+        self.filed: list[tuple[str, bytes]] = []
+        self._error = error
 
     def enter_row(
         self, ucn: str, case_number: str, name: str, files: list, case_url: str = ""
     ) -> None:
         self.calls.append((ucn, case_number, name, files, case_url))
+        self.filed.extend((path.name, path.read_bytes()) for path in files)
+        if self._error:
+            raise self._error
 
 
 def make_row(search_last: str = "DOE") -> dict:
@@ -83,16 +98,35 @@ class ProcessRowTests(unittest.TestCase):
         runner = FakeRunner()
         outcome, written = self.run_row(FakeCcis(CcisResult(FAKE_PDF, True)), runner)
         self.assertEqual(outcome, Outcome.FILED)
-        self.assertEqual(len(runner.calls), 1)
-        self.assertEqual(written, ["1_DOE_John.pdf"])
+        self.assertEqual(runner.filed, [("1_DOE_John.pdf", FAKE_PDF)])
+        self.assertEqual(written, [])
 
     def test_no_record_pdf_is_filed_too(self):
         runner = FakeRunner()
         outcome, written = self.run_row(FakeCcis(CcisResult(FAKE_PDF, False)), runner)
         self.assertEqual(outcome, Outcome.FILED_NO_RECORD)
-        self.assertEqual(len(runner.calls), 1)
-        self.assertEqual(written, ["1_DOE_John_NO_RECORD.pdf"])
-        self.assertTrue(runner.calls[0][3][0].name.endswith("_NO_RECORD.pdf"))
+        self.assertEqual(runner.filed, [("1_DOE_John_NO_RECORD.pdf", FAKE_PDF)])
+        self.assertEqual(written, [])
+
+    def test_pdf_is_deleted_when_stac_fails_too(self):
+        for error, expected in (
+            (RowProblem("odd"), Outcome.STAC_PROBLEM),
+            (SaveMayHaveHappened("odd"), Outcome.CHECK_BY_HAND),
+        ):
+            with self.subTest(error=type(error).__name__):
+                runner = FakeRunner(error=error)
+                outcome, written = self.run_row(FakeCcis(CcisResult(FAKE_PDF, True)), runner)
+                self.assertEqual(outcome, expected)
+                self.assertEqual(len(runner.filed), 1)
+                self.assertEqual(written, [])
+
+    def test_pdf_is_deleted_when_stac_stops_the_run(self):
+        runner = FakeRunner(error=SystemProblem("odd"))
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaises(SystemProblem):
+                main.process_row(make_row(), FakeCcis(CcisResult(FAKE_PDF, True)), runner,
+                                 Path(folder))
+            self.assertEqual(list(Path(folder).iterdir()), [])
 
     def compound_row(self) -> dict:
         row = make_row("DOE SMITH")
@@ -109,7 +143,8 @@ class ProcessRowTests(unittest.TestCase):
         )
         self.assertEqual(len(runner.calls), 1)
         # Named for the person on the sheet, not for the variant that hit.
-        self.assertEqual(written, ["1_DOE_SMITH_John.pdf"])
+        self.assertEqual([name for name, _ in runner.filed], ["1_DOE_SMITH_John.pdf"])
+        self.assertEqual(written, [])
 
     def test_compound_name_hit_on_the_full_name_is_an_ordinary_filing(self):
         ccis = ScriptedCcis(hits={("John", "DOE SMITH")})
@@ -119,12 +154,10 @@ class ProcessRowTests(unittest.TestCase):
 
     def test_compound_name_all_misses_files_the_full_name_page(self):
         ccis, runner = ScriptedCcis(), FakeRunner()
-        with tempfile.TemporaryDirectory() as folder:
-            outcome = main.process_row(self.compound_row(), ccis, runner, Path(folder))
-            filed = runner.calls[0][3][0].read_bytes()
+        outcome, _ = self.run_row(ccis, runner, self.compound_row())
         self.assertEqual(outcome, Outcome.FILED_NO_RECORD)
         self.assertEqual(len(ccis.searches), 6)
-        self.assertEqual(filed, FAKE_PDF + b"1")
+        self.assertEqual(runner.filed[0][1], FAKE_PDF + b"1")
 
     def test_ccis_problem_on_a_later_variant_files_nothing(self):
         ccis, runner = ScriptedCcis(error_on=2), FakeRunner()
