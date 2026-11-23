@@ -128,13 +128,14 @@ report:
 # Paths, relative to the project root unless absolute.
 paths:
   logs: "logs"
-  # Captured case summaries, in a dated folder per run. Kept after filing:
-  # they are the audit trail, and what somebody would file by hand for a row
-  # that needs it.
+  # Captured case summaries, in a dated folder per run. Each is written only
+  # so it can be uploaded, and deleted once STAC is done with it, filed or
+  # not: a case that was not filed is on the next report anyway.
   pdfs: "pdfs"
   results: "results"
   # Report exports, each saved as AutoCCIS_<date>_<time>.xls with a .xlsx
-  # working copy beside it holding every row's outcome.
+  # working copy beside it holding every row's outcome. Only the latest
+  # pass's pair is kept; earlier ones are deleted once a new export arrives.
   reports: "reports"
   # chromedriver.exe, used for both browsers. Leave blank to let Selenium
   # find one, or webdriver_manager fetch one.

@@ -17,8 +17,10 @@ the user's Downloads. Chrome names it AutoCCIS.xls and writes over a file of
 that name, so a raw export left behind by a failed run once hid every later
 one. The incoming folder is emptied before the export is clicked, which
 leaves the download as the only thing that can arrive there. It is then
-renamed with the date and time and moved up into the reports folder, so each
-run's export is kept and none overwrites another.
+renamed with the date and time and moved up into the reports folder. Every
+earlier export and its working copy is then deleted, so only the latest
+pass's is kept: a case that failed is still open, so it is on the next
+report anyway.
 
 The browser stays on the report page afterwards. Each case opens in a tab of
 its own, so nothing needs the main tab to be anywhere in particular.
@@ -144,6 +146,15 @@ PARTIAL_SUFFIXES = (".crdownload", ".tmp", ".part")
 # The report's name, which Chrome uses for the file. Only used to name the
 # renamed copy and to warn if some other report came down instead.
 REPORT_NAME = "AutoCCIS"
+
+# Seconds to wait, once a download finishes under a name other than the
+# report's, for Chrome to rename it to the report. On 2026-11-20 the rename
+# came within about five seconds, both times it was seen.
+RENAME_TO_REPORT_SECONDS = 15
+
+# What report_reader adds to a working copy's name while saving it. A save cut
+# short leaves one behind, and it is cleared with the export it belonged to.
+SAVING_SUFFIX = ".saving"
 
 # The subfolder of the reports folder Chrome downloads into. Only raw,
 # unrenamed downloads ever sit here, so emptying it loses nothing a pass used.
@@ -282,16 +293,31 @@ def fetch_report(
             downloaded = arrived
             break
 
-        # Chrome names an HTML response with no filename downloads.htm. That
-        # is STAC answering the export with a page, not the report. It is left
-        # in the incoming folder, ignored from here on, and the export clicked
-        # again. The next pass empties it.
+        # A file under another name, usually downloads.htm, is not always the
+        # end of the download. On 2026-11-20 Chrome wrote downloads.htm, then
+        # renamed it to the report a few seconds later. So the report gets a
+        # short wait of its own before the other file is written off.
         logger.warning(
-            "The export came back as %r, not %s. Clicking export again.",
-            arrived.name, REPORT_NAME,
+            "The export came back as %r, not %s. Waiting up to %ss for it to "
+            "be renamed.", arrived.name, REPORT_NAME, RENAME_TO_REPORT_SECONDS,
         )
+        renamed = _wait_for_report(incoming, before, RENAME_TO_REPORT_SECONDS)
+        if renamed is not None:
+            logger.info("%r became %s", arrived.name, renamed.name)
+            downloaded = renamed
+            break
+
+        # Still not the report, so most likely STAC answering the export with
+        # a page. It is left in the incoming folder, ignored from here on, and
+        # the export clicked again. The next pass empties it.
+        logger.warning("No %s arrived. Clicking export again.", REPORT_NAME)
         _log_chrome_downloads(driver)
-        before[arrived.name] = arrived.stat().st_mtime_ns
+        try:
+            before[arrived.name] = arrived.stat().st_mtime_ns
+        except FileNotFoundError:
+            # Gone already, so there is nothing left of it to mistake for a
+            # new download.
+            pass
 
     if downloaded is None:
         raise SystemProblem(
@@ -305,6 +331,9 @@ def fetch_report(
     _rename(downloaded, final)
 
     logger.info("Report saved as %s", final.name)
+    # Only once the new export is safely in place, so a pass that fails to
+    # fetch still leaves the last one to look at.
+    _remove_old_exports(download_dir, keep=final)
     return final
 
 
@@ -593,6 +622,31 @@ def _empty_incoming(folder: Path) -> None:
             )
 
 
+def _remove_old_exports(folder: Path, keep: Path) -> None:
+    """Delete every earlier export and working copy from the reports folder. Never raises.
+
+    Only the latest pass's export is kept. A case that failed is still open,
+    so it is on the next report anyway, and nothing reads an older export
+    unless it is named with --report. Each removal is logged by name. A file
+    that cannot be removed, usually a working copy open in Excel, is logged
+    and left for the next pass to try again.
+
+    Args:
+        folder: The reports folder.
+        keep: The export this pass just saved.
+    """
+    patterns = (f"{REPORT_NAME}_*", f".{REPORT_NAME}_*{SAVING_SUFFIX}")
+    for pattern in patterns:
+        for path in folder.glob(pattern):
+            if not path.is_file() or path.stem == keep.stem:
+                continue
+            try:
+                path.unlink()
+                logger.info("Removed the earlier export %s", path.name)
+            except OSError as error:
+                logger.warning("Could not remove %s, leaving it: %s", path.name, error)
+
+
 def _files_in(folder: Path) -> dict[str, int]:
     """Each file in `folder` right now, with its last-modified time in nanoseconds.
 
@@ -659,6 +713,50 @@ def _rename(source: Path, target: Path) -> None:
             raise SystemProblem(f"Could not rename the export {source.name}: {error}") from error
 
 
+def _wait_for_report(folder: Path, before: dict[str, int], seconds: float) -> Path | None:
+    """Wait for a finished download named as the report, ignoring any other file.
+
+    Finished means not a partial file, not empty, and the same size across
+    two looks. A file that vanishes between being listed and being measured
+    is skipped, since Chrome renaming it looks exactly like that.
+
+    Args:
+        folder: The incoming folder.
+        before: Files to ignore, from _files_in, unless written since.
+        seconds: How long to wait.
+
+    Returns:
+        The report file, or None if none finished within `seconds`.
+    """
+    deadline = time.monotonic() + seconds
+    last = None
+    while time.monotonic() < deadline:
+        sizes = {}
+        for path in _new_files(folder, before):
+            if (
+                REPORT_NAME.lower() not in path.name.lower()
+                or path.suffix.lower() in PARTIAL_SUFFIXES
+            ):
+                continue
+            try:
+                stat = path.stat()
+            except FileNotFoundError:
+                continue
+            sizes[path] = (stat.st_mtime_ns, stat.st_size)
+        if sizes:
+            newest = max(sizes, key=lambda p: sizes[p][0])
+            size = sizes[newest][1]
+            # Name and size together, so a different file of the same size
+            # does not pass as the first one holding steady.
+            if size > 0 and last == (newest.name, size):
+                return newest
+            last = (newest.name, size)
+        else:
+            last = None
+        time.sleep(POLL_SECONDS)
+    return None
+
+
 def _wait_for_finish(folder: Path, before: dict[str, int], seconds: float) -> Path:
     """Wait for the new download to finish, and return it.
 
@@ -675,8 +773,15 @@ def _wait_for_finish(folder: Path, before: dict[str, int], seconds: float) -> Pa
         partial = [p for p in new if p.suffix.lower() in PARTIAL_SUFFIXES]
         done = [p for p in new if p.suffix.lower() not in PARTIAL_SUFFIXES]
         if done and not partial:
-            newest = max(done, key=lambda p: p.stat().st_mtime)
-            size = newest.stat().st_size
+            try:
+                newest = max(done, key=lambda p: p.stat().st_mtime)
+                size = newest.stat().st_size
+            except FileNotFoundError:
+                # Renamed between the listing and the look. The next look
+                # sees it under its new name.
+                last_size = -1
+                time.sleep(POLL_SECONDS)
+                continue
             if size > 0 and size == last_size:
                 return newest
             last_size = size
