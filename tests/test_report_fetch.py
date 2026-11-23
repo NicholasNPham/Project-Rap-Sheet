@@ -85,6 +85,75 @@ class DownloadWatchTests(unittest.TestCase):
         self.assertEqual(found.name, "AutoCCIS.xls")
 
 
+class WaitForReportTests(unittest.TestCase):
+    """Chrome finishing a download as downloads.htm, then renaming it."""
+
+    def setUp(self):
+        self._folder = tempfile.TemporaryDirectory()
+        self.folder = Path(self._folder.name)
+        self.before = rf._files_in(self.folder)
+
+    def tearDown(self):
+        self._folder.cleanup()
+
+    def test_rename_to_report_is_picked_up(self):
+        stray = self.folder / "downloads.htm"
+        stray.write_bytes(b"made-up export")
+
+        def rename() -> None:
+            time.sleep(0.6)
+            stray.rename(self.folder / "AutoCCIS.xls")
+
+        threading.Thread(target=rename).start()
+        found = rf._wait_for_report(self.folder, self.before, 5)
+        self.assertIsNotNone(found)
+        self.assertEqual(found.name, "AutoCCIS.xls")
+
+    def test_other_file_alone_is_not_the_report(self):
+        (self.folder / "downloads.htm").write_bytes(b"<html></html>")
+        self.assertIsNone(rf._wait_for_report(self.folder, self.before, 1.5))
+
+    def test_partial_report_is_not_finished(self):
+        (self.folder / "AutoCCIS.xls.crdownload").write_bytes(b"half")
+        self.assertIsNone(rf._wait_for_report(self.folder, self.before, 1.5))
+
+    def test_empty_report_is_not_finished(self):
+        (self.folder / "AutoCCIS.xls").write_bytes(b"")
+        self.assertIsNone(rf._wait_for_report(self.folder, self.before, 1.5))
+
+
+class RemoveOldExportsTests(unittest.TestCase):
+    def setUp(self):
+        self._folder = tempfile.TemporaryDirectory()
+        self.folder = Path(self._folder.name)
+        self.keep = self.folder / "AutoCCIS_2026-11-20_180000.xls"
+        self.keep.write_bytes(b"made-up export")
+
+    def tearDown(self):
+        self._folder.cleanup()
+
+    def test_removes_earlier_exports_and_working_copies(self):
+        for name in (
+            "AutoCCIS_2026-11-20_150000.xls",
+            "AutoCCIS_2026-11-20_150000.xlsx",
+            ".AutoCCIS_2026-11-20_150000.xlsx.saving",
+        ):
+            (self.folder / name).write_bytes(b"made-up")
+        rf._remove_old_exports(self.folder, self.keep)
+        self.assertEqual([p.name for p in self.folder.iterdir()], [self.keep.name])
+
+    def test_keeps_this_pass_and_other_files(self):
+        (self.folder / "AutoCCIS_2026-11-20_180000.xlsx").write_bytes(b"made-up")
+        (self.folder / "notes.txt").write_bytes(b"made-up")
+        (self.folder / "incoming").mkdir()
+        rf._remove_old_exports(self.folder, self.keep)
+        self.assertEqual(
+            sorted(p.name for p in self.folder.iterdir()),
+            ["AutoCCIS_2026-11-20_180000.xls", "AutoCCIS_2026-11-20_180000.xlsx",
+             "incoming", "notes.txt"],
+        )
+
+
 class _ClosedSwitchTo:
     """switch_to for a browser that has closed: every switch fails."""
 
