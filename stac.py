@@ -49,6 +49,7 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import Select, WebDriverWait
+from urllib3.exceptions import ReadTimeoutError
 from webdriver_manager.chrome import ChromeDriverManager
 
 from exceptions import RowProblem, SystemProblem
@@ -59,6 +60,12 @@ logger = get_logger(__name__)
 # Seconds. Defaults only; config.yaml overrides both.
 DEFAULT_WAIT_TIMEOUT = 10
 DEFAULT_UPLOAD_TIMEOUT = 60
+
+# Seconds Chrome may spend loading any one page. Must stay under Selenium's
+# own 120 second wait on chromedriver: past that, Selenium raises a urllib3
+# ReadTimeoutError instead of a TimeoutException, which skips the
+# WebDriverException handlers and ends a --watch as if it were a bug.
+PAGE_LOAD_TIMEOUT_SECONDS = 60
 
 # Attempts per row. The second one gets a fresh browser.
 DEFAULT_MAX_ATTEMPTS = 2
@@ -605,9 +612,12 @@ class StacSession:
         self.wait = WebDriverWait(self.driver, self.wait_timeout)
 
         try:
+            self.driver.set_page_load_timeout(PAGE_LOAD_TIMEOUT_SECONDS)
             self.driver.get(self.url)
             self.driver.maximize_window()
-        except WebDriverException as error:
+        except (WebDriverException, ReadTimeoutError) as error:
+            # ReadTimeoutError is the backstop for chromedriver itself hanging,
+            # which the page load timeout cannot cut short.
             self.close()
             raise SystemProblem(f"Could not load STAC at {self.url}: {error}") from error
 
@@ -719,7 +729,7 @@ class StacSession:
             return
         try:
             self.driver.quit()
-        except WebDriverException as error:
+        except (WebDriverException, ReadTimeoutError) as error:
             logger.warning("STAC's Chrome did not close cleanly: %s", error)
         finally:
             self.driver = None
